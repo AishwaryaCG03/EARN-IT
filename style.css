@@ -150,7 +150,8 @@ main {
   margin-left: 222px;
   padding: 43px clamp(28px, 4vw, 80px) 60px;
 }
-main > * {
+main > *,
+main > .contents > * {
   max-width: 1190px;
   margin-inline: auto;
 }
@@ -720,4 +721,77 @@ form .primary {
 .toast {
   overflow-wrap: anywhere;
   max-width: 90vw;
+}
+.startup {
+  max-width: 420px;
+  margin: 15vh auto;
+  padding: 24px;
+}
+.accountBadge {
+  color: var(--green);
+  font-size: 13px;
+  font-weight: 550;
+  margin: 0 0 20px;
+}
+.guestLogin {
+  color: #bd9aff;
+}
+.mobile .accountBadge {
+  margin: 0 5px 0 auto;
+}
+.authForm {
+  padding: 26px;
+}
+.authForm .alt {
+  border: 1px solid #383541;
+  border-radius: 9px;
+  justify-content: center;
+  padding: 10px;
+  margin-top: 18px;
+}
+.authForm h2 {
+  margin-bottom: 10px;
+}
+.authForm p {
+  font-size: 14px;
+}
+.authForm input:not([type="checkbox"]) {
+  font-size: 16px;
+}
+.success {
+  color: var(--green);
+}
+.failure {
+  color: #ff969e;
+}
+.syncWarning {
+  border: 1px solid #815b31;
+  border-radius: 12px;
+  color: #ffcb84;
+  padding: 14px;
+  margin-bottom: 16px;
+}
+@media (max-width: 420px) {
+  .authForm {
+    padding: 18px;
+  }
+  .authForm button {
+    font-size: 13px;
+  }
+}
+.importHint {
+  font-size: 13px;
+  color: #c9aaff;
+  justify-content: space-between;
+  text-align: left;
+  width: 100%;
+  margin-bottom: 20px;
+  background: #20182c;
+  border-radius: 10px;
+  padding: 14px;
+}
+input[type="file"]::file-selector-button {
+  color: var(--purple);
+  margin-right: 10px;
+  cursor: pointer;
 }

@@ -47,7 +47,7 @@ export const fresh = () => ({
   templates: [] as { name: string; p: Plan }[],
   sample: false,
 });
-export type State = ReturnType<typeof fresh>;
+export type State = ReturnType<typeof fresh> & { guestImports?: string[] };
 export function guest() {
   const s = fresh(),
     p = plan();
@@ -167,6 +167,9 @@ export function copy(p: Plan): Plan {
   };
 }
 export function syncDaily(source: Plan, target: Plan) {
+  // A device farther east may already have started this date.
+  if (target.tasks.some((t) => t.done) || target.perks.some((r) => r.used))
+    return;
   if (!target.strict) {
     for (const t of [...target.tasks]) {
       if (!t.inherited) continue;

@@ -1,9 +1,16 @@
 import React, { useState as use, useEffect } from "react";
 import { createRoot } from "react-dom/client";
-import { createClient } from "@supabase/supabase-js";
+import { same } from "./reconcile";
+import { db, loadPlans, type Plans } from "./account";
+import { AccountPanel, AuthDialog, SyncWarning, signOut } from "./AccountUI";
+import { useSyncExternalStore, useRef } from "react";
 import { motion } from "framer-motion";
 import {
   House,
+  CloudCheck,
+  LogIn,
+  CloudOff,
+  RefreshCw,
   CalendarDays,
   ChartNoAxesColumn,
   Settings,
@@ -39,7 +46,6 @@ import {
 } from "lucide-react";
 import {
   fresh,
-  guest,
   date,
   next,
   mission,
@@ -55,16 +61,10 @@ import {
   copy,
   roll,
   id,
-  type State,
   type Plan,
 } from "./model";
 import "@fontsource-variable/inter";
 import "./style.css";
-const env = import.meta.env,
-  db =
-    env.VITE_SUPABASE_URL && env.VITE_SUPABASE_ANON_KEY
-      ? createClient(env.VITE_SUPABASE_URL, env.VITE_SUPABASE_ANON_KEY)
-      : null;
 const icons = [
   Gamepad2,
   Clapperboard,
@@ -94,11 +94,14 @@ const fmt = (
     year: "numeric",
   },
 ) => new Date(k + "T12:00").toLocaleDateString("en-US", opt);
-let queue = Promise.resolve(),
-  rev = 0,
-  failed = false;
-function App({ initial, user }: { initial: State; user: string }) {
-  const [s, set] = use(initial),
+function App({ store, email }: { store: Plans; email: string }) {
+  const view = useSyncExternalStore(store.subscribe, store.snapshot);
+  const { state: s, phase, external } = view;
+  const user = store.user,
+    save = store.save;
+  const [auth, promptAuth] = use<
+      "login" | "signup" | "forgot" | "reset" | null
+    >(null),
     [tab, go] = use(0),
     [modal, show] = use(""),
     [msg, say] = use(""),
@@ -107,7 +110,6 @@ function App({ initial, user }: { initial: State; user: string }) {
     [day, D] = use(date),
     [today, now] = use(date),
     [menu, M] = use(false),
-    [error, E] = use(""),
     [month, B] = use(0);
   const tomorrow = next(today),
     key = tab === 1 ? tomorrow : today,
@@ -115,45 +117,51 @@ function App({ initial, user }: { initial: State; user: string }) {
     q = s.days[day] || plan(),
     a = stats(p),
     sorted = [...p.tasks].sort((a, b) => b.xp - a.xp);
-  function save(data: State) {
-    const snapshot = structuredClone(data);
-    set(snapshot);
-    if (!user) {
-      localStorage.setItem("earn", JSON.stringify(snapshot));
+  useEffect(store.start, [store]);
+  const priorView = useRef(view);
+  useEffect(() => {
+    const previous = priorView.current;
+    priorView.current = view;
+    if (previous.external === external || !modal) return;
+    // Keep new drafts open when an unrelated change arrives.
+    const before = previous.state.days[day] ?? plan();
+    if (
+      modal === "Mission" &&
+      before.strict === q.strict &&
+      same(
+        before.tasks.find((x) => x.id === task.id),
+        q.tasks.find((x) => x.id === task.id),
+      ) &&
+      same(
+        before.perks.find((x) => x.id === perk.id || x.links.includes(task.id)),
+        q.perks.find((x) => x.id === perk.id || x.links.includes(task.id)),
+      )
+    )
+      return;
+    if (
+      modal === "Privilege" &&
+      !before.perks.some((x) => x.id === perk.id) &&
+      !q.perks.some((x) => x.id === perk.id)
+    ) {
+      if (
+        perk.links.length &&
+        (!q.tasks.some((t) => t.id === perk.links[0]) ||
+          linked(q, perk.links[0]))
+      )
+        R({ ...perk, links: [] });
       return;
     }
-    queue = queue
-      .then(async () => {
-        if (failed) return;
-        const table = db!.from("plans"),
-          row = { owner: user, data: snapshot, revision: rev + 1 };
-        const res = await (
-          rev
-            ? table.update(row).eq("owner", user).eq("revision", rev)
-            : table.insert(row)
-        )
-          .select()
-          .single();
-        if (res.error) throw res.error;
-        rev++;
-      })
-      .catch(() => {
-        failed = true;
-        E(
-          "Sync stopped. Check your connection or another session. Reload to restore the last cloud save.",
-        );
-      });
-  }
-  useEffect(() => {
-    save(s);
-  }, []);
+    show("");
+    say("Updated on another device. Reopen to edit the latest version.");
+  }, [view, external, modal, q, day, task, perk]);
   useEffect(() => {
     const tick = () => {
       if (today !== date()) {
         show("");
         go(0);
+        if (store.snapshot().phase === "conflict") return;
         now(date());
-        save(roll(structuredClone(s)));
+        save(roll(structuredClone(store.snapshot().state)));
       }
     };
     const timer = setInterval(tick, 1000);
@@ -164,7 +172,7 @@ function App({ initial, user }: { initial: State; user: string }) {
       window.removeEventListener("focus", tick);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [s, today]);
+  }, [save, store, today]);
   useEffect(() => {
     if (msg) {
       const t = setTimeout(() => say(""), 2400);
@@ -206,7 +214,7 @@ function App({ initial, user }: { initial: State; user: string }) {
     show(name);
   }
   function update(k: string, fn: (p: Plan) => void) {
-    if (date() !== today) return;
+    if (date() !== today || store.snapshot().phase === "conflict") return;
     const data = structuredClone(s),
       dest = data.days[k];
     fn(dest);
@@ -443,6 +451,31 @@ function App({ initial, user }: { initial: State; user: string }) {
       </section>
     </div>
   );
+  const accountBadge = !db ? null : user ? (
+    <button className="accountBadge" onClick={() => go(3)}>
+      {phase === "saved" ? (
+        <CloudCheck size={16} />
+      ) : phase === "saving" ? (
+        <RefreshCw size={16} />
+      ) : (
+        <CloudOff size={16} />
+      )}{" "}
+      {phase === "saved"
+        ? "Synced"
+        : phase === "saving"
+          ? "Saving…"
+          : "Sync paused"}
+    </button>
+  ) : (
+    <button
+      className="accountBadge guestLogin"
+      aria-label="Open login"
+      onClick={() => promptAuth("login")}
+    >
+      <LogIn size={16} />
+      Log in
+    </button>
+  );
   const profile = (
     <button className="profile" onClick={() => go(3)}>
       <i>{s.name[0].toUpperCase()}</i>
@@ -487,6 +520,7 @@ function App({ initial, user }: { initial: State; user: string }) {
           })}
         </nav>
         <footer>
+          {accountBadge}
           <div className="flex justify-between text-xs">
             <b className="flex gap-1 items-center text-purple-400">
               <Zap size={15} fill="currentColor" />
@@ -505,6 +539,7 @@ function App({ initial, user }: { initial: State; user: string }) {
       <main>
         <div className="mobile">
           {logo}
+          {accountBadge}
           {profile}
         </div>
         <header>
@@ -556,375 +591,339 @@ function App({ initial, user }: { initial: State; user: string }) {
             </button>
           </div>
         </header>
-        {error && <p className="text-red-400">{error}</p>}
-        {tab === 0 && (
-          <div className="hero">
-            <div className="ring">
-              <svg viewBox="0 0 150 150">
-                <circle cx="75" cy="75" r="66" />
-                <motion.circle
-                  cx="75"
-                  cy="75"
-                  r="66"
-                  pathLength={1}
-                  initial={{ pathLength: 0 }}
-                  animate={{ pathLength: a.score / 100 }}
-                  transition={{ duration: 0.8 }}
-                />
-              </svg>
-              <b>{a.score}%</b>
-              <span>Daily progress</span>
-            </div>
-            <div className="summary">
-              <h3>
-                {a.score === 100
-                  ? "You earned this."
-                  : a.n === 0
-                    ? "No shortcuts. Earn it."
-                    : p.tasks.length - a.n === 1
-                      ? "One mission to go."
-                      : "Discipline over motivation."}
-              </h3>
-              <div className="metrics">
-                {[
-                  [Target, a.n + "/" + p.tasks.length, "Missions"],
-                  [Flame, streak, "Day streak"],
-                  [
-                    LockKeyholeOpen,
-                    a.earned + "/" + p.perks.length,
-                    "Unlocked",
-                  ],
-                ].map(([I, n, l]: any) => (
-                  <div key={l}>
-                    <b>
-                      <I />
-                      {n}
-                    </b>
-                    {l}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        )}
-        {tab === 1 && (
-          <section className="panel flex flex-wrap gap-3 items-center mb-7">
-            {!p.strict && (
-              <>
-                <button
-                  onClick={() => {
-                    if (confirm("Replace tomorrow with today’s plan?"))
-                      update(key, (d) =>
-                        Object.assign(d, copy(s.days[today]), { log: d.log }),
-                      );
-                  }}
-                >
-                  Copy today
-                </button>
-                <button onClick={() => show("Templates")}>Templates</button>
-              </>
-            )}
-            <button
-              className="primary ml-auto"
-              disabled={!p.tasks.length || p.strict}
-              onClick={() => show("Review plan")}
-            >
-              <CalendarCheck />
-              {p.strict
-                ? "Strict plan committed"
-                : p.committed
-                  ? "Review commitment"
-                  : "Commit to Tomorrow"}
-            </button>
-          </section>
-        )}
-        {tab < 2 && (
-          <>
-            {list}
-            {p.strict && (
-              <button
-                className="mt-5"
-                onClick={() => open("Emergency override")}
-              >
-                <ShieldCheck /> Strict Mode · Emergency override
+        <SyncWarning store={store} view={view} />
+        <div className="contents" inert={phase === "conflict"}>
+          {user &&
+            tab === 0 &&
+            !s.guestImports?.length &&
+            !history.some((k) => s.days[k].tasks.length > 0) && (
+              <button className="importHint" onClick={() => go(3)}>
+                Already have guest plans? Review them in Settings{" "}
+                <ChevronRight size={16} />
               </button>
             )}
-          </>
-        )}
-        {tab === 2 && (
-          <div className="grid gap-5">
-            <section className="panel">
-              <h2>
-                <Trophy />
-                Level {level + 1} · {levels[level]}
-              </h2>
-              {xp} XP ·{" "}
-              {level < 4 ? 500 - (xp % 500) + " XP to next level" : "Max level"}
-              <p>
-                Current streak {streak} · Personal best {best} days
-              </p>
-              <p>Complete every mission to build your streak.</p>
-              <div className="flex gap-4 flex-wrap">
-                {[
-                  [xp > 0, "First mission"],
-                  [best >= 1, "Perfect day"],
-                  [best >= 7, "Perfect week"],
-                  [xp >= 1000, "1,000 XP"],
-                ].map(([yes, title]) => (
-                  <b
-                    className={yes ? "text-green-400" : "text-zinc-500"}
-                    key={String(title)}
-                  >
-                    ✦ {title}
-                  </b>
-                ))}
+          {tab === 0 && (
+            <div className="hero">
+              <div className="ring">
+                <svg viewBox="0 0 150 150">
+                  <circle cx="75" cy="75" r="66" />
+                  <motion.circle
+                    cx="75"
+                    cy="75"
+                    r="66"
+                    pathLength={1}
+                    initial={{ pathLength: 0 }}
+                    animate={{ pathLength: a.score / 100 }}
+                    transition={{ duration: 0.8 }}
+                  />
+                </svg>
+                <b>{a.score}%</b>
+                <span>Daily progress</span>
               </div>
-            </section>
-            <div className="grid md:grid-cols-2 gap-5">
-              <section className="panel">
-                <h2>Last 7 days</h2>
-                <div className="flex justify-between items-end text-xs">
-                  {Array.from({ length: 7 }, (_, i) => {
-                    let k = next(today, i - 6),
-                      n = stats(s.days[k] || plan()).score;
-                    return (
-                      <div className="text-center" key={k}>
-                        {n}%
-                        <div
-                          style={{ height: n + 3 }}
-                          className="rounded bg-violet-500 my-2"
-                        />
-                        {fmt(k, { weekday: "short" })}
-                      </div>
-                    );
-                  })}
+              <div className="summary">
+                <h3>
+                  {a.score === 100
+                    ? "You earned this."
+                    : a.n === 0
+                      ? "No shortcuts. Earn it."
+                      : p.tasks.length - a.n === 1
+                        ? "One mission to go."
+                        : "Discipline over motivation."}
+                </h3>
+                <div className="metrics">
+                  {[
+                    [Target, a.n + "/" + p.tasks.length, "Missions"],
+                    [Flame, streak, "Day streak"],
+                    [
+                      LockKeyholeOpen,
+                      a.earned + "/" + p.perks.length,
+                      "Unlocked",
+                    ],
+                  ].map(([I, n, l]: any) => (
+                    <div key={l}>
+                      <b>
+                        <I />
+                        {n}
+                      </b>
+                      {l}
+                    </div>
+                  ))}
                 </div>
-              </section>
-              <section className="panel">
-                <h2>
-                  <button onClick={() => B(month - 1)}>‹</button>
-                  {fmt(date(0, startMonth), { month: "long", year: "numeric" })}
-                  <button disabled={!month} onClick={() => B(month + 1)}>
-                    ›
-                  </button>
-                </h2>
-                <div className="grid grid-cols-7 gap-1">
-                  {Array.from(
-                    {
-                      length: new Date(
-                        startMonth.getFullYear(),
-                        startMonth.getMonth() + 1,
-                        0,
-                      ).getDate(),
-                    },
-                    (_, i) => {
-                      let k = date(i, startMonth),
-                        n = stats(s.days[k] || plan()).score;
-                      return (
-                        <div
-                          key={k}
-                          title={k + " · " + n + "%"}
-                          className="text-center text-xs rounded py-1"
-                          style={{
-                            gridColumnStart: i
-                              ? undefined
-                              : startMonth.getDay() + 1,
-                            background: n
-                              ? "rgba(140,78,255," + (0.22 + n * 0.007) + ")"
-                              : "#26262c",
-                          }}
-                        >
-                          {i + 1}
-                        </div>
-                      );
-                    },
-                  )}
-                </div>
-              </section>
+              </div>
             </div>
-            <h2>Daily history</h2>
-            {history.reverse().map((k) => {
-              const d = s.days[k],
-                z = stats(d),
-                past = k !== today;
-              return (
-                <details key={k} className="panel">
-                  <summary>
-                    {fmt(k)} · {z.score}% · {z.xp} XP
-                  </summary>
-                  <p>
-                    {z.n} completed · {d.tasks.length - z.n}{" "}
-                    {past ? "missed" : "pending"} · {z.earned} privileges earned
-                    · {d.perks.length - z.earned} {past ? "missed" : "locked"}
-                  </p>
-                  {d.tasks.map((t) => (
-                    <p key={t.id}>
-                      {t.name} ·{" "}
-                      {t.done ? "Completed" : past ? "Incomplete" : "Pending"}{" "}
-                      {past && !t.done && (
-                        <button
-                          onClick={() => {
-                            D(today);
-                            T({
-                              ...t,
-                              id: id(),
-                              daily: false,
-                              inherited: false,
-                            });
-                            R(reward());
-                            show("Mission");
-                          }}
-                        >
-                          Reschedule
-                        </button>
-                      )}
-                    </p>
-                  ))}
-                  {d.perks.map((r) => (
-                    <p key={r.id}>
-                      {r.name} ·{" "}
-                      {r.used
-                        ? "Used"
-                        : historical(d, r)
-                          ? past
-                            ? "Expired"
-                            : "Earned"
-                          : past
-                            ? "Missed · Expired"
-                            : "Locked"}
-                    </p>
-                  ))}
-                  {d.log.map((l, i) => (
-                    <p key={i}>{l}</p>
-                  ))}
-                </details>
-              );
-            })}
-          </div>
-        )}
-        {tab === 3 && (
-          <div className="grid gap-5">
-            <form
-              className="panel"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const name = String(
-                  new FormData(e.currentTarget).get("name"),
-                ).trim();
-                if (name) {
-                  save({ ...s, name });
-                  say("Profile updated");
-                }
-              }}
-            >
-              <h2>Profile</h2>
-              <label>
-                Display name
-                <input
-                  name="name"
-                  defaultValue={s.name}
-                  required
-                  maxLength={22}
-                />
-              </label>
-              <button className="primary">Save name</button>
-            </form>
-            <section className="panel">
-              <h2>{user ? "Cloud account" : "Guest mode"}</h2>
-              {user ? (
-                <button
-                  onClick={async () => {
-                    await queue;
-                    await db!.auth.signOut();
-                  }}
-                >
-                  Sign out
-                </button>
-              ) : (
+          )}
+          {tab === 1 && (
+            <section className="panel flex flex-wrap gap-3 items-center mb-7">
+              {!p.strict && (
                 <>
-                  <p>
-                    Guest plans stay in this browser. Signing in opens a
-                    separate cloud profile.
-                  </p>
-                  {db ? (
-                    <form
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        const { error } = await db!.auth.signInWithOtp({
-                          email: String(
-                            new FormData(e.currentTarget).get("email"),
-                          ),
-                          options: { emailRedirectTo: location.origin },
-                        });
-                        say(
-                          error?.message ||
-                            "Check your email for the sign-in link",
-                        );
-                      }}
-                    >
-                      <input
-                        type="email"
-                        name="email"
-                        placeholder="Email address"
-                        required
-                      />
-                      <button className="primary">Email sign-in link</button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const { error } = await db!.auth.signInWithOAuth({
-                            provider: "google",
-                            options: { redirectTo: location.origin },
-                          });
-                          if (error) say(error.message);
-                        }}
-                      >
-                        Continue with Google
-                      </button>
-                    </form>
-                  ) : (
-                    <p>
-                      Google and email sign-in require Supabase configuration.
-                    </p>
-                  )}
-                </>
-              )}
-            </section>
-            <section className="panel">
-              <h2>Self-accountability</h2>
-              <p>
-                EARN IT tracks your choices. Blocking external apps or
-                real-world activities requires additional device integrations.
-                Time allowances are self-managed.
-              </p>
-              <p>
-                Plans activate at local midnight (
-                {Intl.DateTimeFormat().resolvedOptions().timeZone}). Enable
-                Strict Mode when committing tomorrow’s plan.
-              </p>
-              {!user &&
-                s.sample &&
-                !Object.values(s.days).some(
-                  (d) => d.strict || d.log.length,
-                ) && (
                   <button
                     onClick={() => {
-                      if (
-                        confirm(
-                          "Erase all guest plans, edits, templates and history?",
-                        )
-                      )
-                        save(roll({ ...fresh(), name: s.name }));
+                      if (confirm("Replace tomorrow with today’s plan?"))
+                        update(key, (d) =>
+                          Object.assign(d, copy(s.days[today]), { log: d.log }),
+                        );
                     }}
                   >
-                    Clear example and all guest data
+                    Copy today
                   </button>
-                )}
+                  <button onClick={() => show("Templates")}>Templates</button>
+                </>
+              )}
+              <button
+                className="primary ml-auto"
+                disabled={!p.tasks.length || p.strict}
+                onClick={() => show("Review plan")}
+              >
+                <CalendarCheck />
+                {p.strict
+                  ? "Strict plan committed"
+                  : p.committed
+                    ? "Review commitment"
+                    : "Commit to Tomorrow"}
+              </button>
             </section>
-          </div>
-        )}
+          )}
+          {tab < 2 && (
+            <>
+              {list}
+              {p.strict && (
+                <button
+                  className="mt-5"
+                  onClick={() => open("Emergency override")}
+                >
+                  <ShieldCheck /> Strict Mode · Emergency override
+                </button>
+              )}
+            </>
+          )}
+          {tab === 2 && (
+            <div className="grid gap-5">
+              <section className="panel">
+                <h2>
+                  <Trophy />
+                  Level {level + 1} · {levels[level]}
+                </h2>
+                {xp} XP ·{" "}
+                {level < 4
+                  ? 500 - (xp % 500) + " XP to next level"
+                  : "Max level"}
+                <p>
+                  Current streak {streak} · Personal best {best} days
+                </p>
+                <p>Complete every mission to build your streak.</p>
+                <div className="flex gap-4 flex-wrap">
+                  {[
+                    [xp > 0, "First mission"],
+                    [best >= 1, "Perfect day"],
+                    [best >= 7, "Perfect week"],
+                    [xp >= 1000, "1,000 XP"],
+                  ].map(([yes, title]) => (
+                    <b
+                      className={yes ? "text-green-400" : "text-zinc-500"}
+                      key={String(title)}
+                    >
+                      ✦ {title}
+                    </b>
+                  ))}
+                </div>
+              </section>
+              <div className="grid md:grid-cols-2 gap-5">
+                <section className="panel">
+                  <h2>Last 7 days</h2>
+                  <div className="flex justify-between items-end text-xs">
+                    {Array.from({ length: 7 }, (_, i) => {
+                      let k = next(today, i - 6),
+                        n = stats(s.days[k] || plan()).score;
+                      return (
+                        <div className="text-center" key={k}>
+                          {n}%
+                          <div
+                            style={{ height: n + 3 }}
+                            className="rounded bg-violet-500 my-2"
+                          />
+                          {fmt(k, { weekday: "short" })}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+                <section className="panel">
+                  <h2>
+                    <button onClick={() => B(month - 1)}>‹</button>
+                    {fmt(date(0, startMonth), {
+                      month: "long",
+                      year: "numeric",
+                    })}
+                    <button disabled={!month} onClick={() => B(month + 1)}>
+                      ›
+                    </button>
+                  </h2>
+                  <div className="grid grid-cols-7 gap-1">
+                    {Array.from(
+                      {
+                        length: new Date(
+                          startMonth.getFullYear(),
+                          startMonth.getMonth() + 1,
+                          0,
+                        ).getDate(),
+                      },
+                      (_, i) => {
+                        let k = date(i, startMonth),
+                          n = stats(s.days[k] || plan()).score;
+                        return (
+                          <div
+                            key={k}
+                            title={k + " · " + n + "%"}
+                            className="text-center text-xs rounded py-1"
+                            style={{
+                              gridColumnStart: i
+                                ? undefined
+                                : startMonth.getDay() + 1,
+                              background: n
+                                ? "rgba(140,78,255," + (0.22 + n * 0.007) + ")"
+                                : "#26262c",
+                            }}
+                          >
+                            {i + 1}
+                          </div>
+                        );
+                      },
+                    )}
+                  </div>
+                </section>
+              </div>
+              <h2>Daily history</h2>
+              {history.reverse().map((k) => {
+                const d = s.days[k],
+                  z = stats(d),
+                  past = k !== today;
+                return (
+                  <details key={k} className="panel">
+                    <summary>
+                      {fmt(k)} · {z.score}% · {z.xp} XP
+                    </summary>
+                    <p>
+                      {z.n} completed · {d.tasks.length - z.n}{" "}
+                      {past ? "missed" : "pending"} · {z.earned} privileges
+                      earned · {d.perks.length - z.earned}{" "}
+                      {past ? "missed" : "locked"}
+                    </p>
+                    {d.tasks.map((t) => (
+                      <p key={t.id}>
+                        {t.name} ·{" "}
+                        {t.done ? "Completed" : past ? "Incomplete" : "Pending"}{" "}
+                        {past && !t.done && (
+                          <button
+                            onClick={() => {
+                              D(today);
+                              T({
+                                ...t,
+                                id: id(),
+                                daily: false,
+                                inherited: false,
+                              });
+                              R(reward());
+                              show("Mission");
+                            }}
+                          >
+                            Reschedule
+                          </button>
+                        )}
+                      </p>
+                    ))}
+                    {d.perks.map((r) => (
+                      <p key={r.id}>
+                        {r.name} ·{" "}
+                        {r.used
+                          ? "Used"
+                          : historical(d, r)
+                            ? past
+                              ? "Expired"
+                              : "Earned"
+                            : past
+                              ? "Missed · Expired"
+                              : "Locked"}
+                      </p>
+                    ))}
+                    {d.log.map((l, i) => (
+                      <p key={i}>{l}</p>
+                    ))}
+                  </details>
+                );
+              })}
+            </div>
+          )}
+          {tab === 3 && (
+            <div className="grid gap-5">
+              <AccountPanel
+                store={store}
+                view={view}
+                email={email}
+                open={promptAuth}
+              />
+              <form
+                className="panel"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const name = String(
+                    new FormData(e.currentTarget).get("name"),
+                  ).trim();
+                  if (name) {
+                    save({ ...s, name });
+                    say("Profile updated");
+                  }
+                }}
+              >
+                <h2>Profile</h2>
+                <label>
+                  Display name
+                  <input
+                    name="name"
+                    key={s.name}
+                    defaultValue={s.name}
+                    required
+                    maxLength={22}
+                  />
+                </label>
+                <button className="primary">Save name</button>
+              </form>
+              <section className="panel">
+                <h2>Self-accountability</h2>
+                <p>
+                  EARN IT tracks your choices. Blocking external apps or
+                  real-world activities requires additional device integrations.
+                  Time allowances are self-managed.
+                </p>
+                <p>
+                  Plans activate at local midnight (
+                  {Intl.DateTimeFormat().resolvedOptions().timeZone}). Enable
+                  Strict Mode when committing tomorrow’s plan.
+                </p>
+                {!user &&
+                  s.sample &&
+                  !Object.values(s.days).some(
+                    (d) => d.strict || d.log.length,
+                  ) && (
+                    <button
+                      onClick={() => {
+                        if (
+                          confirm(
+                            "Erase all guest plans, edits, templates and history?",
+                          )
+                        )
+                          save(roll({ ...fresh(), name: s.name }));
+                      }}
+                    >
+                      Clear example and all guest data
+                    </button>
+                  )}
+              </section>
+            </div>
+          )}
+        </div>
       </main>
-      {modal && (
+      {auth && <AuthDialog initial={auth} onClose={() => promptAuth(null)} />}
+      {modal && phase !== "conflict" && (
         <div
           className="overlay"
           onMouseDown={(e) => {
@@ -1257,30 +1256,85 @@ function App({ initial, user }: { initial: State; user: string }) {
     </>
   );
 }
-const root = createRoot(document.getElementById("root")!);
-async function boot() {
-  const user = (await db?.auth.getSession())?.data.session?.user.id || "";
-  db?.auth.onAuthStateChange((_, session) => {
-    if ((session?.user.id || "") !== user) location.reload();
-  });
-  let initial;
-  if (user) {
-    const { data, error } = await db!
-      .from("plans")
-      .select()
-      .eq("owner", user)
-      .maybeSingle();
-    if (error) throw error;
-    rev = data?.revision || 0;
-    initial = data?.data || fresh();
-  } else
-    initial = JSON.parse(localStorage.getItem("earn") || "null") || guest();
-  root.render(<App initial={roll(initial)} user={user} />);
+
+type Identity = { id: string; email: string; name: string };
+const anonymous: Identity = { id: "", email: "", name: "" };
+function Root() {
+  const [identity, identify] = use<Identity | null>(db ? null : anonymous);
+  const [store, connect] = use<Plans | null>(null);
+  const [retry, again] = use(0);
+  const [problem, failed] = use(false);
+  const [reset, recover] = use(false);
+  useEffect(() => {
+    if (!db) return;
+    const {
+      data: { subscription },
+    } = db.auth.onAuthStateChange((event, session) => {
+      if (event === "PASSWORD_RECOVERY") recover(true);
+      if (!session) recover(false);
+      const u = session?.user,
+        name = u?.user_metadata?.display_name || u?.user_metadata?.full_name;
+      identify((prev) =>
+        prev && prev.id === (u?.id || "") && prev.email === (u?.email || "")
+          ? prev
+          : u
+            ? {
+                id: u.id,
+                email: u.email || "",
+                name: typeof name === "string" ? name : "",
+              }
+            : anonymous,
+      );
+    });
+    return () => subscription.unsubscribe();
+  }, []);
+  useEffect(() => {
+    if (!identity) return;
+    let active = true;
+    connect(null);
+    failed(false);
+    loadPlans(identity.id, identity.name)
+      .then((result) => {
+        if (active) connect(result);
+      })
+      .catch(() => {
+        if (active) failed(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [identity, retry]);
+  if (reset && identity?.id)
+    return <AuthDialog initial="reset" onClose={() => recover(false)} />;
+  if (problem)
+    return (
+      <section className="panel startup">
+        <h2>Couldn’t load your plans</h2>
+        <p>
+          {identity?.id
+            ? "Check your connection and try again. No guest data has been written to this account."
+            : "Check browser storage and try again."}
+        </p>
+        <div className="flex gap-5">
+          <button className="primary" onClick={() => again(retry + 1)}>
+            Retry
+          </button>
+          {identity?.id && (
+            <button onClick={() => signOut().catch(() => failed(true))}>
+              Sign out
+            </button>
+          )}
+        </div>
+      </section>
+    );
+  if (!store || !identity || identity.id !== store.user)
+    return (
+      <div role="status" className="startup text-center">
+        Loading your plans…
+      </div>
+    );
+  return <App key={identity.id} store={store} email={identity.email} />;
 }
-boot().catch(() =>
-  root.render(
-    <p>Unable to load your plan. Check storage and connection, then reload.</p>,
-  ),
-);
+createRoot(document.getElementById("root")!).render(<Root />);
 if (import.meta.env.PROD && "serviceWorker" in navigator)
   navigator.serviceWorker.register("/sw.js");
